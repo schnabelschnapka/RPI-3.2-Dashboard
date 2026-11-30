@@ -1,0 +1,647 @@
+#!/usr/bin/env python3
+# rb-tft32-dash.py - Seiten auf dem 3,2-Zoll-Display: System, Wetter, BVG-Abfahrten, Kubernetes.
+# Taste an GPIO 18: Tipp = naechste Seite, halten = Display aus/an.
+import datetime, glob, json, mmap, os, shutil, socket, struct, subprocess, threading, time, urllib.request
+from PIL import Image, ImageDraw, ImageFont
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+FB_DEV = os.environ.get("FB_DEV", "")
+FB_IDX = os.environ.get("FB_IDX", "1")
+FB_SYS = os.environ.get("FB_SYS", "/sys/class/graphics")
+ROTATE = int(os.environ.get("ROTATE", "0"))
+INTERVAL = float(os.environ.get("INTERVAL", "1"))
+PAGES = [p for p in os.environ.get("PAGES", "system,wetter,bvg,k8s").split(",") if p]
+WETTER_LAT = os.environ.get("WETTER_LAT", "52.5416")
+WETTER_LON = os.environ.get("WETTER_LON", "13.3495")
+WETTER_ORT = os.environ.get("WETTER_ORT", "Wedding 13353")
+BVG_STOP = os.environ.get("BVG_STOP", "900009105")
+BVG_NAME = os.environ.get("BVG_NAME", "Seestr./Amrumer Str.")
+K8S_CONFIG = os.environ.get("K8S_CONFIG", "/etc/rb-tft32/kubeconfig")
+BTN_PIN = int(os.environ.get("BTN_PIN", "18"))
+GPIO_DEV = os.environ.get("GPIOMEM", "/dev/gpiomem")
+LONG_PRESS = float(os.environ.get("LONG_PRESS", "1.0"))
+PREVIEW = os.environ.get("PREVIEW", "")
+PREVIEW_PAGE = os.environ.get("PREVIEW_PAGE", "system")
+MAX_FRAMES = int(os.environ.get("MAX_FRAMES", "0"))
+
+BG = (12, 16, 24)
+GRID = (40, 50, 64)
+DIM = (120, 135, 150)
+WHITE = (235, 240, 245)
+ACCENT = (90, 170, 255)
+BAR_BG = (30, 38, 50)
+GREEN = (60, 200, 120)
+YELLOW = (240, 190, 60)
+RED = (230, 80, 70)
+FONT_PATHS = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
+FONT_BOLD = ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
+TITLES = {"system": "System", "wetter": "Wetter", "bvg": "Abfahrten", "k8s": "Kubernetes"}
+WMO = {0: "Klar", 1: "Überwiegend klar", 2: "Teils bewölkt", 3: "Bedeckt", 45: "Nebel", 48: "Reifnebel",
+       51: "Leichter Nieselregen", 53: "Nieselregen", 55: "Starker Nieselregen", 61: "Leichter Regen",
+       63: "Regen", 65: "Starker Regen", 71: "Leichter Schnee", 73: "Schnee", 75: "Starker Schnee",
+       80: "Regenschauer", 81: "Regenschauer", 82: "Starke Schauer", 95: "Gewitter",
+       96: "Gewitter mit Hagel", 99: "Gewitter mit Hagel"}
+
+_fonts = {}
+_prev = {}
+
+
+def log(msg):
+    print(datetime.datetime.now().strftime("%H:%M:%S"), msg, flush=True)
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def font(size, bold=False):
+    key = (size, bold)
+    if key not in _fonts:
+        f = None
+        for p in (FONT_BOLD if bold else []) + FONT_PATHS:
+            if os.path.exists(p):
+                f = ImageFont.truetype(p, size)
+                break
+        _fonts[key] = f or ImageFont.load_default()
+    return _fonts[key]
+
+
+def lh(f):
+    return f.getbbox("Ag")[3] + 3
+
+
+def fit(d, text, f, maxw):
+    if d.textlength(text, font=f) <= maxw:
+        return text
+    while text and d.textlength(text + "…", font=f) > maxw:
+        text = text[:-1]
+    return text + "…"
+
+
+def color_pct(p):
+    return GREEN if p < 60 else YELLOW if p < 85 else RED
+
+
+def color_temp(t):
+    return GREEN if t < 60 else YELLOW if t < 70 else RED
+
+
+def bar(d, x, y, w, h, pct):
+    pct = max(0.0, min(100.0, pct))
+    d.rectangle([x, y, x + w, y + h], fill=BAR_BG)
+    fill = int((w - 2) * pct / 100)
+    if fill > 0:
+        d.rectangle([x + 1, y + 1, x + 1 + fill, y + h - 1], fill=color_pct(pct))
+
+
+# ---------- Daten ----------
+
+def http_json(url, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": "rb-tft32-dash/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+class Src:
+    # Holt Daten im Hintergrund, damit das Display bei Netzausfall nicht haengt
+    def __init__(self, fn, interval):
+        self.fn, self.interval = fn, interval
+        self.data, self.err, self.ts, self.busy = None, None, 0.0, False
+
+    def get(self):
+        if not self.busy and time.time() - self.ts >= self.interval:
+            self.busy = True
+            threading.Thread(target=self._run, daemon=True).start()
+        return self.data, self.err, self.ts
+
+    def _run(self):
+        try:
+            self.data, self.err = self.fn(), None
+        except Exception as e:
+            self.err = (str(e) or type(e).__name__)[:80]
+        self.ts = time.time()
+        self.busy = False
+
+
+def fetch_wetter():
+    url = (f"https://api.open-meteo.com/v1/forecast?latitude={WETTER_LAT}&longitude={WETTER_LON}"
+           "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"
+           "&timezone=Europe%2FBerlin")
+    c = http_json(url)["current"]
+    return {"temp": c["temperature_2m"], "gefuehlt": c["apparent_temperature"],
+            "feuchte": c["relative_humidity_2m"], "wind": c["wind_speed_10m"],
+            "text": WMO.get(c["weather_code"], "Unbekannt")}
+
+
+def fetch_bvg():
+    url = f"https://v6.bvg.transport.rest/stops/{BVG_STOP}/departures?duration=60&results=10"
+    data = http_json(url)
+    deps = data.get("departures", []) if isinstance(data, dict) else data
+    now = datetime.datetime.now(datetime.timezone.utc)
+    out = []
+    for d in deps:
+        when = d.get("when") or d.get("plannedWhen")
+        if not when:
+            continue
+        t = datetime.datetime.fromisoformat(when)
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=datetime.timezone.utc)
+        secs = (t - now).total_seconds()
+        if secs < -30:
+            continue
+        delay = d.get("delay")
+        out.append({
+            "linie": (d.get("line") or {}).get("name") or "?",
+            "ziel": d.get("direction") or "",
+            "min": max(0, int(secs // 60)),
+            "zeit": t.astimezone().strftime("%H:%M"),
+            "verspaetung": round(delay / 60) if delay else 0,
+            "ausfall": bool(d.get("cancelled")),
+        })
+    return out[:7]
+
+
+def kubectl(*args):
+    if not os.path.exists(K8S_CONFIG):
+        raise RuntimeError(f"keine kubeconfig: {K8S_CONFIG}")
+    kc = shutil.which("kubectl")
+    if not kc:
+        raise RuntimeError("kubectl nicht installiert")
+    res = subprocess.run([kc, "--kubeconfig", K8S_CONFIG, "--request-timeout=8s", *args],
+                         capture_output=True, text=True, timeout=25)
+    if res.returncode:
+        raise RuntimeError((res.stderr.strip() or "kubectl-Fehler").splitlines()[-1][:80])
+    return res.stdout
+
+
+def fetch_k8s():
+    nodes = []
+    for n in json.loads(kubectl("get", "nodes", "-o", "json"))["items"]:
+        ready = next((c["status"] for c in n["status"]["conditions"] if c["type"] == "Ready"), "?")
+        nodes.append({"name": n["metadata"]["name"], "ready": ready == "True", "cpu": "", "ram": ""})
+    try:
+        top = {}
+        for line in kubectl("top", "nodes", "--no-headers").splitlines():
+            p = line.split()
+            if len(p) >= 5:
+                top[p[0]] = (p[2], p[4])
+        for n in nodes:
+            if n["name"] in top:
+                n["cpu"], n["ram"] = top[n["name"]]
+    except RuntimeError:
+        pass
+    pods = json.loads(kubectl("get", "pods", "-A", "-o", "json"))["items"]
+    per_ns, problems = {}, []
+    for p in pods:
+        ns = p["metadata"]["namespace"]
+        per_ns[ns] = per_ns.get(ns, 0) + 1
+        phase = p["status"].get("phase", "?")
+        restarts, reason = 0, ""
+        for cs in p["status"].get("containerStatuses", []) or []:
+            restarts += cs.get("restartCount", 0)
+            w = (cs.get("state") or {}).get("waiting") or {}
+            reason = w.get("reason") or reason
+        if phase in ("Failed", "Unknown", "Pending") or reason:
+            problems.append({"name": f"{ns}/{p['metadata']['name']}", "why": reason or phase, "restarts": restarts})
+    ns_top = sorted(per_ns.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+    return {"nodes": nodes, "total": len(pods), "ns": ns_top, "problems": problems[:3], "nprob": len(problems)}
+
+
+SOURCES = {
+    "wetter": Src(fetch_wetter, 600),
+    "bvg": Src(fetch_bvg, 30),
+    "k8s": Src(fetch_k8s, 30),
+}
+
+
+def cpu_usage():
+    res = {}
+    with open("/proc/stat") as f:
+        for line in f:
+            if not line.startswith("cpu"):
+                break
+            p = line.split()
+            v = [int(x) for x in p[1:]]
+            total, idle = sum(v), v[3] + v[4]
+            if p[0] in _prev:
+                pt, pi = _prev[p[0]]
+                dt, di = total - pt, idle - pi
+                res[p[0]] = 100.0 * (1 - di / dt) if dt > 0 else 0.0
+            else:
+                res[p[0]] = 0.0
+            _prev[p[0]] = (total, idle)
+    total_pct = res.pop("cpu", 0.0)
+    cores = [res[k] for k in sorted(res, key=lambda s: int(s[3:]))]
+    return total_pct, cores
+
+
+def ip_addr():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.5)
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "-"
+
+
+def metrics():
+    cpu, cores = cpu_usage()
+    mem = {}
+    for line in read("/proc/meminfo").splitlines():
+        k, _, v = line.partition(":")
+        if v.strip():
+            mem[k] = int(v.split()[0])
+    total = mem.get("MemTotal", 1)
+    avail = mem.get("MemAvailable", 0)
+    st = os.statvfs("/")
+    temp = int(read("/sys/class/thermal/thermal_zone0/temp", "0") or 0) / 1000
+    freq = int(read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "0") or 0) / 1000
+    up = int(float((read("/proc/uptime", "0").split() or ["0"])[0]))
+    days, rem = divmod(up, 86400)
+    hours, rem = divmod(rem, 3600)
+    uptime = f"{days}d {hours}h {rem // 60}m" if days else f"{hours}h {rem // 60}m"
+    return {
+        "host": socket.gethostname(), "cpu": cpu, "cores": cores, "temp": temp, "freq": freq,
+        "load": os.getloadavg(), "ram": 100.0 * (1 - avail / max(1, total)),
+        "ram_txt": f"{(total - avail) / 1024:.0f}/{total / 1024:.0f} MB",
+        "disk": 100.0 * (1 - st.f_bavail / max(1, st.f_blocks)),
+        "disk_txt": f"{st.f_bavail * st.f_frsize / 1e9:.1f} GB frei",
+        "uptime": uptime, "ip": ip_addr(),
+    }
+
+
+# ---------- Seiten ----------
+
+def chrome(d, W, H, title, idx, n):
+    # Kopfzeile und Fusszeile mit Seitenpunkten; gibt den Inhaltsbereich zurueck
+    pad = max(4, W // 60)
+    f_m = font(max(11, H // 17))
+    f_s = font(max(9, H // 23))
+    d.text((pad, pad), title, font=f_m, fill=ACCENT)
+    clock = datetime.datetime.now().strftime("%H:%M:%S")
+    d.text((W - pad - d.textlength(clock, font=f_m), pad), clock, font=f_m, fill=WHITE)
+    y = pad + lh(f_m)
+    d.line([pad, y, W - pad, y], fill=GRID)
+    fy = H - pad - lh(f_s)
+    d.line([pad, fy - pad // 2, W - pad, fy - pad // 2], fill=GRID)
+    gap = 10
+    for i in range(n):
+        cx = W - pad - (n - 1 - i) * gap - 3
+        cy = fy + lh(f_s) // 2 - 1
+        d.ellipse([cx - 3, cy - 3, cx + 3, cy + 3], fill=WHITE if i == idx else GRID)
+    return y + pad, fy - pad
+
+
+def page_system(d, W, H, top, bot):
+    m = metrics()
+    pad = max(4, W // 60)
+    x0, x1 = pad, W - pad
+    f_s = font(max(9, H // 23))
+    f_m = font(max(11, H // 17))
+    f_l = font(max(16, H // 7))
+    y = top
+    d.text((x0, y), "CPU", font=f_m, fill=ACCENT)
+    txt = f"{m['cpu']:.0f} %"
+    d.text((x1 - d.textlength(txt, font=f_l), y), txt, font=f_l, fill=color_pct(m["cpu"]))
+    y += lh(f_l)
+    bh = max(6, H // 36)
+    bar(d, x0, y, x1 - x0, bh, m["cpu"])
+    y += bh + pad // 2
+    cw = (x1 - x0 - pad) // 2
+    lw = int(d.textlength("C0 ", font=f_s)) + 2
+    tw = int(d.textlength("100%", font=f_s))
+    for i, c in enumerate(m["cores"]):
+        cx = x0 + (i % 2) * (cw + pad)
+        cy = y + (i // 2) * (lh(f_s) + 2)
+        d.text((cx, cy), f"C{i}", font=f_s, fill=DIM)
+        bar(d, cx + lw, cy + 3, cw - lw - tw - pad, lh(f_s) - 6, c)
+        p = f"{c:.0f}%"
+        d.text((cx + cw - d.textlength(p, font=f_s), cy), p, font=f_s, fill=WHITE)
+    y += ((len(m["cores"]) + 1) // 2) * (lh(f_s) + 2) + pad // 2
+    rows = [("Temperatur", f"{m['temp']:.1f} °C", color_temp(m["temp"])),
+            ("Takt", f"{m['freq']:.0f} MHz", WHITE),
+            ("Last", " ".join(f"{v:.2f}" for v in m["load"]), WHITE),
+            ("Laufzeit", m["uptime"], WHITE)]
+    for i in range(0, len(rows), 2):
+        for j, (lab, val, col) in enumerate(rows[i:i + 2]):
+            x = x0 + j * (cw + pad)
+            d.text((x, y), lab, font=f_s, fill=DIM)
+            d.text((x + cw - d.textlength(val, font=f_s), y), val, font=f_s, fill=col)
+        y += lh(f_s)
+    y += pad // 2
+    for lab, pct, det in [("RAM", m["ram"], m["ram_txt"]), ("Speicher", m["disk"], m["disk_txt"])]:
+        d.text((x0, y), lab, font=f_s, fill=DIM)
+        d.text((x1 - d.textlength(det, font=f_s), y), det, font=f_s, fill=WHITE)
+        y += lh(f_s)
+        bar(d, x0, y, x1 - x0, max(5, bh // 2 + 1), pct)
+        y += max(5, bh // 2 + 1) + pad // 2
+    return f"IP {m['ip']}"
+
+
+def page_wetter(d, W, H, top, bot):
+    pad = max(4, W // 60)
+    f_s = font(max(9, H // 23))
+    f_m = font(max(11, H // 17))
+    f_xl = font(max(20, H // 3))
+    data, err, ts = SOURCES["wetter"].get()
+    if data is None:
+        d.text((pad, top), fit(d, err or "lade Wetterdaten …", f_s, W - 2 * pad), font=f_s, fill=RED if err else DIM)
+        return f"{WETTER_ORT}  ·  Stand --:--"
+    t = f"{data['temp']:.0f} °C"
+    d.text((pad, top), t, font=f_xl, fill=color_temp(data["temp"]))
+    x = pad + d.textlength(t, font=f_xl) + pad
+    maxw = W - x - pad
+    y = top + pad // 2
+    d.text((x, y), fit(d, data["text"], f_m, maxw), font=f_m, fill=WHITE)
+    y += lh(f_m)
+    for line in (f"gefühlt {data['gefuehlt']:.0f} °C", f"Wind {data['wind']:.0f} km/h",
+                 f"Feuchte {data['feuchte']:.0f} %"):
+        d.text((x, y), line, font=f_s, fill=DIM)
+        y += lh(f_s)
+    if err:
+        d.text((pad, bot - lh(f_s)), fit(d, f"Fehler: {err}", f_s, W - 2 * pad), font=f_s, fill=RED)
+    stand = datetime.datetime.fromtimestamp(ts).strftime("%H:%M") if ts else "--:--"
+    return f"{WETTER_ORT}  ·  Stand {stand}"
+
+
+def page_bvg(d, W, H, top, bot):
+    pad = max(4, W // 60)
+    f_s = font(max(9, H // 23))
+    f_m = font(max(11, H // 17))
+    f_b = font(max(11, H // 17), True)
+    data, err, ts = SOURCES["bvg"].get()
+    if data is None:
+        d.text((pad, top), fit(d, err or "lade Abfahrten …", f_s, W - 2 * pad), font=f_s, fill=RED if err else DIM)
+        return f"{BVG_NAME}  ·  Stand --:--"
+    if not data:
+        d.text((pad, top), "keine Abfahrten in den nächsten 60 min", font=f_s, fill=DIM)
+    y = top
+    lw = 44
+    for dep in data:
+        if y + lh(f_m) > bot:
+            break
+        d.text((pad, y), fit(d, dep["linie"], f_b, lw), font=f_b, fill=ACCENT)
+        if dep["ausfall"]:
+            status, col = "fällt aus", RED
+        elif dep["verspaetung"] > 0:
+            status, col = f"+{dep['verspaetung']}", YELLOW
+        else:
+            status, col = "", DIM
+        when = "jetzt" if dep["min"] == 0 else f"{dep['min']} min"
+        right = when + (f"  {status}" if status else "")
+        rw = d.textlength(right, font=f_m)
+        d.text((W - pad - rw, y), right, font=f_m, fill=col if status else WHITE)
+        d.text((pad + lw, y), fit(d, dep["ziel"], f_m, W - 2 * pad - lw - rw - 6), font=f_m, fill=WHITE)
+        y += lh(f_m)
+    stand = datetime.datetime.fromtimestamp(ts).strftime("%H:%M") if ts else "--:--"
+    return f"{BVG_NAME}  ·  Stand {stand}"
+
+
+def page_k8s(d, W, H, top, bot):
+    pad = max(4, W // 60)
+    f_s = font(max(9, H // 23))
+    f_m = font(max(11, H // 17))
+    data, err, ts = SOURCES["k8s"].get()
+    if data is None:
+        d.text((pad, top), fit(d, err or "lade Cluster-Daten …", f_s, W - 2 * pad), font=f_s, fill=RED if err else DIM)
+        d.text((pad, top + lh(f_s)), fit(d, f"erwartet: {K8S_CONFIG}", f_s, W - 2 * pad), font=f_s, fill=DIM)
+        return "Cluster"
+    y = top
+    for n in data["nodes"]:
+        if y + lh(f_m) > bot:
+            break
+        d.ellipse([pad, y + 5, pad + 7, y + 12], fill=GREEN if n["ready"] else RED)
+        val = f"CPU {n['cpu'] or '-'}  RAM {n['ram'] or '-'}"
+        vw = d.textlength(val, font=f_s)
+        d.text((pad + 14, y), fit(d, n["name"], f_m, W - 2 * pad - 14 - vw - 6), font=f_m, fill=WHITE)
+        d.text((W - pad - vw, y + 2), val, font=f_s, fill=DIM)
+        y += lh(f_m)
+    pr = RED if data["nprob"] else GREEN
+    d.text((pad, y), f"Pods gesamt {data['total']}   Probleme {data['nprob']}", font=f_s, fill=pr)
+    y += lh(f_s) + 2
+    colw = (W - 2 * pad) // 2
+    for i, (ns, cnt) in enumerate(data["ns"]):
+        x = pad + (i % 2) * colw
+        d.text((x, y + (i // 2) * lh(f_s)), fit(d, f"{ns} {cnt}", f_s, colw - 6), font=f_s, fill=DIM)
+    y += ((len(data["ns"]) + 1) // 2) * lh(f_s) + 2
+    for p in data["problems"]:
+        if y + lh(f_s) > bot:
+            break
+        txt = f"{p['name']}  {p['why']}  R{p['restarts']}"
+        d.text((pad, y), fit(d, txt, f_s, W - 2 * pad), font=f_s, fill=YELLOW)
+        y += lh(f_s)
+    stand = datetime.datetime.fromtimestamp(ts).strftime("%H:%M") if ts else "--:--"
+    return f"Cluster  ·  Stand {stand}"
+
+
+PAGE_FUNCS = {"system": page_system, "wetter": page_wetter, "bvg": page_bvg, "k8s": page_k8s}
+
+
+def render(name, W, H, idx, n):
+    img = Image.new("RGB", (W, H), BG)
+    d = ImageDraw.Draw(img)
+    fn = PAGE_FUNCS.get(name)
+    top, bot = chrome(d, W, H, TITLES.get(name, name), idx, n)
+    pad = max(4, W // 60)
+    f_s = font(max(9, H // 23))
+    fy = H - pad - lh(f_s)
+    if fn is None:
+        d.text((pad, top), f"Seite '{name}' gibt es nicht", font=f_s, fill=RED)
+        footer = "unbekannte Seite"
+    else:
+        footer = fn(d, W, H, top, bot)
+    d.text((pad, fy), fit(d, footer, f_s, W - 2 * pad - n * 10 - 6), font=f_s, fill=DIM)
+    return img
+
+
+def frame_for(name, fw, fh, idx, n):
+    if ROTATE in (90, 270):
+        img = render(name, fh, fw, idx, n).rotate(ROTATE, expand=True)
+    else:
+        img = render(name, fw, fh, idx, n)
+    if img.size != (fw, fh):
+        img = img.resize((fw, fh))
+    return img
+
+
+# ---------- Taste ----------
+
+class Button(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.events = []
+        self.lock = threading.Lock()
+
+    def push(self, ev):
+        with self.lock:
+            self.events.append(ev)
+
+    def pop(self):
+        with self.lock:
+            ev, self.events = self.events, []
+        return ev
+
+    def run(self):
+        for cmd in (["pinctrl", "set", str(BTN_PIN), "ip", "pu"], ["raspi-gpio", "set", str(BTN_PIN), "pu"]):
+            try:
+                if subprocess.run(cmd, capture_output=True).returncode == 0:
+                    break
+            except OSError:
+                pass
+        try:
+            fd = os.open(GPIO_DEV, os.O_RDWR | os.O_SYNC)
+            gm = mmap.mmap(fd, 4096, mmap.MAP_SHARED, mmap.PROT_READ)
+        except OSError as e:
+            log(f"Taste: kein GPIO-Zugriff ({e}). Seitenwechsel per Taste deaktiviert.")
+            return
+        bit = 1 << BTN_PIN
+        down, quiet = None, 0.0
+        log(f"Taste an GPIO {BTN_PIN}: Tipp = naechste Seite, halten = Display aus/an")
+        while True:
+            pressed = not (struct.unpack_from("<I", gm, 0x34)[0] & bit)
+            now = time.time()
+            if down is None:
+                if pressed and now >= quiet:
+                    down = now
+            elif not pressed:
+                dur = now - down
+                down, quiet = None, now + 0.05
+                if dur >= 0.03:
+                    self.push("long" if dur >= LONG_PRESS else "tap")
+            time.sleep(0.01)
+
+
+# ---------- Framebuffer ----------
+
+def find_fb():
+    if FB_DEV:
+        return FB_DEV, f"{FB_SYS}/fb{FB_IDX}"
+    for sysdir in sorted(glob.glob(f"{FB_SYS}/fb*")):
+        name = read(f"{sysdir}/name")
+        if name and "vc4" not in name.lower():
+            return f"/dev/fb{os.path.basename(sysdir)[2:]}", sysdir
+    return None, None
+
+
+def fb_geometry(sysdir):
+    try:
+        w, h = [int(v) for v in read(f"{sysdir}/virtual_size", "").split(",")]
+    except ValueError:
+        w, h = 320, 240
+    bpp = int(read(f"{sysdir}/bits_per_pixel", "16") or 16)
+    return w, h, bpp
+
+
+def to_bytes(img, bpp):
+    if bpp == 32:
+        r, g, b = img.split()
+        return Image.merge("RGBA", (b, g, r, Image.new("L", img.size, 255))).tobytes()
+    if np is not None:
+        a = np.asarray(img, dtype=np.uint16)
+        v = ((a[..., 0] >> 3) << 11) | ((a[..., 1] >> 2) << 5) | (a[..., 2] >> 3)
+        return v.astype("<u2").tobytes()
+    data = img.tobytes()
+    out = bytearray(len(data) // 3 * 2)
+    for i in range(len(data) // 3):
+        r, g, b = data[3 * i], data[3 * i + 1], data[3 * i + 2]
+        v = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+        out[2 * i] = v & 0xFF
+        out[2 * i + 1] = v >> 8
+    return bytes(out)
+
+
+def run_fb(dev, sysdir, btn):
+    fw, fh, bpp = fb_geometry(sysdir)
+    size = fw * fh * bpp // 8
+    log(f"Framebuffer {dev}: {fw}x{fh}, {bpp} bpp, Seiten: {', '.join(PAGES)}")
+    idx, on, off_drawn, n = 0, True, False, 0
+    with open(dev, "r+b", buffering=0) as f:
+        try:
+            mm = mmap.mmap(f.fileno(), size)
+            log("Schreibweg: mmap")
+        except (OSError, ValueError) as e:
+            mm = None
+            log(f"mmap nicht moeglich ({e}), nutze write()")
+        try:
+            while True:
+                for ev in btn.pop():
+                    if ev == "tap":
+                        idx = (idx + 1) % len(PAGES)
+                        log(f"Seite: {PAGES[idx]}")
+                    elif ev == "long":
+                        on = not on
+                        log(f"Display {'an' if on else 'aus'}")
+                data = None
+                if on:
+                    data = to_bytes(frame_for(PAGES[idx], fw, fh, idx, len(PAGES)), bpp)
+                    off_drawn = False
+                elif not off_drawn:
+                    data = bytes(size)
+                    off_drawn = True
+                if data is not None:
+                    if mm is not None:
+                        mm[:len(data)] = data
+                        mm.flush()
+                    else:
+                        f.seek(0)
+                        f.write(data)
+                n += 1
+                if MAX_FRAMES and n >= MAX_FRAMES:
+                    return
+                time.sleep(INTERVAL)
+        finally:
+            if mm is not None:
+                mm.close()
+
+
+def preview():
+    W = int(os.environ.get("PREVIEW_W", "320"))
+    H = int(os.environ.get("PREVIEW_H", "240"))
+    names = [p for p in PAGES if p in PAGE_FUNCS] or ["system"]
+    name = PREVIEW_PAGE if PREVIEW_PAGE in PAGE_FUNCS else names[0]
+    idx = names.index(name) if name in names else 0
+    frame_for(name, W, H, idx, len(names)).save(PREVIEW)
+    log(f"Vorschau gespeichert: {PREVIEW} ({name})")
+
+
+def main():
+    if PREVIEW:
+        preview()
+        return
+    for p in PAGES:
+        if p not in PAGE_FUNCS:
+            log(f"Unbekannte Seite ignoriert: {p}")
+    PAGES[:] = [p for p in PAGES if p in PAGE_FUNCS]
+    if not PAGES:
+        log("Keine gueltigen Seiten konfiguriert.")
+        return
+    btn = Button()
+    btn.start()
+    log("Dashboard startet")
+    while True:
+        dev, sysdir = find_fb()
+        if dev and os.path.exists(dev) and os.path.isdir(sysdir):
+            try:
+                run_fb(dev, sysdir, btn)
+            except OSError as e:
+                log(f"Schreibfehler auf {dev}: {e}. Neuer Versuch in 5 s.")
+        else:
+            log("Kein SPI-Framebuffer gefunden (fb1). Neuer Versuch in 5 s.")
+        if MAX_FRAMES:
+            return
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()
