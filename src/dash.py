@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-# rb-tft32-dash.py - Seiten auf dem 3,2-Zoll-Display: System, Wetter, BVG-Abfahrten, Kubernetes.
+# rb-tft32-dash.py - Seiten auf dem 3,2-Zoll-Display: System, Wetter, BVG-Abfahrten, Kubernetes, Desktop, Terminal.
 # Taste an GPIO 18: Tipp = naechste Seite, halten = Display aus/an.
-import datetime, glob, json, mmap, os, shutil, socket, struct, subprocess, threading, time, urllib.request
+import datetime, glob, io, json, mmap, os, shlex, shutil, socket, struct, subprocess, threading, time, urllib.request
 from PIL import Image, ImageDraw, ImageFont
 
 try:
@@ -14,7 +14,7 @@ FB_IDX = os.environ.get("FB_IDX", "1")
 FB_SYS = os.environ.get("FB_SYS", "/sys/class/graphics")
 ROTATE = int(os.environ.get("ROTATE", "0"))
 INTERVAL = float(os.environ.get("INTERVAL", "1"))
-PAGES = [p for p in os.environ.get("PAGES", "system,wetter,bvg,k8s").split(",") if p]
+PAGES = [p for p in os.environ.get("PAGES", "system,wetter,bvg,k8s,desktop,terminal").split(",") if p]
 WETTER_LAT = os.environ.get("WETTER_LAT", "52.5416")
 WETTER_LON = os.environ.get("WETTER_LON", "13.3495")
 WETTER_ORT = os.environ.get("WETTER_ORT", "Wedding 13353")
@@ -24,6 +24,11 @@ K8S_CONFIG = os.environ.get("K8S_CONFIG", "/etc/rb-tft32/kubeconfig")
 BTN_PIN = int(os.environ.get("BTN_PIN", "18"))
 GPIO_DEV = os.environ.get("GPIOMEM", "/dev/gpiomem")
 LONG_PRESS = float(os.environ.get("LONG_PRESS", "1.0"))
+DESK_USER = os.environ.get("DESK_USER", "")
+GRIM = os.environ.get("GRIM", "grim")
+GRIM_SCALE = os.environ.get("GRIM_SCALE", "0.5")
+TERM_CMD = os.environ.get("TERM_CMD", "journalctl -n 200 --no-pager -o cat")
+FC_HOURS = (6, 9, 12, 15, 18, 21)
 PREVIEW = os.environ.get("PREVIEW", "")
 PREVIEW_PAGE = os.environ.get("PREVIEW_PAGE", "system")
 MAX_FRAMES = int(os.environ.get("MAX_FRAMES", "0"))
@@ -39,7 +44,9 @@ YELLOW = (240, 190, 60)
 RED = (230, 80, 70)
 FONT_PATHS = ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"]
 FONT_BOLD = ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
-TITLES = {"system": "System", "wetter": "Wetter", "bvg": "Abfahrten", "k8s": "Kubernetes"}
+FONT_MONO = ["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"]
+TITLES = {"system": "System", "wetter": "Wetter", "bvg": "Abfahrten", "k8s": "Kubernetes",
+          "desktop": "Desktop", "terminal": "Terminal"}
 WMO = {0: "Klar", 1: "Überwiegend klar", 2: "Teils bewölkt", 3: "Bedeckt", 45: "Nebel", 48: "Reifnebel",
        51: "Leichter Nieselregen", 53: "Nieselregen", 55: "Starker Nieselregen", 61: "Leichter Regen",
        63: "Regen", 65: "Starker Regen", 71: "Leichter Schnee", 73: "Schnee", 75: "Starker Schnee",
@@ -62,11 +69,11 @@ def read(path, default=""):
         return default
 
 
-def font(size, bold=False):
-    key = (size, bold)
+def font(size, bold=False, mono=False):
+    key = (size, bold, mono)
     if key not in _fonts:
         f = None
-        for p in (FONT_BOLD if bold else []) + FONT_PATHS:
+        for p in (FONT_MONO if mono else FONT_BOLD if bold else []) + FONT_PATHS:
             if os.path.exists(p):
                 f = ImageFont.truetype(p, size)
                 break
@@ -134,11 +141,57 @@ class Src:
 def fetch_wetter():
     url = (f"https://api.open-meteo.com/v1/forecast?latitude={WETTER_LAT}&longitude={WETTER_LON}"
            "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"
-           "&timezone=Europe%2FBerlin")
-    c = http_json(url)["current"]
+           "&hourly=temperature_2m,precipitation_probability"
+           "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset"
+           "&forecast_days=1&timezone=Europe%2FBerlin")
+    data = http_json(url)
+    c = data["current"]
+    hz, dl = data.get("hourly", {}), data.get("daily", {})
+    temps, regen = hz.get("temperature_2m", []), hz.get("precipitation_probability", [])
+
+    def first(key):
+        vals = dl.get(key) or [None]
+        return vals[0]
+
+    def at(lst, i):
+        return lst[i] if i < len(lst) else None
+
+    def hhmm(iso):
+        return iso[11:16] if iso else None
+
     return {"temp": c["temperature_2m"], "gefuehlt": c["apparent_temperature"],
             "feuchte": c["relative_humidity_2m"], "wind": c["wind_speed_10m"],
-            "text": WMO.get(c["weather_code"], "Unbekannt")}
+            "text": WMO.get(c["weather_code"], "Unbekannt"),
+            "tag": {"min": first("temperature_2m_min"), "max": first("temperature_2m_max"),
+                    "regen": first("precipitation_probability_max"),
+                    "sonne": (hhmm(first("sunrise")), hhmm(first("sunset")))},
+            "stunden": [{"h": h, "temp": at(temps, h), "regen": at(regen, h)} for h in FC_HOURS]}
+
+
+def fetch_desktop():
+    cmd = [GRIM, "-s", GRIM_SCALE, "-t", "ppm", "-"]
+    if DESK_USER and os.geteuid() == 0:
+        env = [f"XDG_RUNTIME_DIR={os.environ.get('XDG_RUNTIME_DIR', '')}",
+               f"WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY', '')}"]
+        cmd = ["runuser", "-u", DESK_USER, "--", "env", *env, *cmd]
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"grim nicht ausfuehrbar: {e}")
+    if res.returncode or not res.stdout:
+        msg = res.stderr.decode(errors="replace").strip().splitlines()
+        raise RuntimeError((msg[-1] if msg else f"grim Exit-Code {res.returncode}")[:80])
+    return Image.open(io.BytesIO(res.stdout)).convert("RGB")
+
+
+def fetch_term():
+    try:
+        res = subprocess.run(shlex.split(TERM_CMD), capture_output=True, text=True, timeout=15)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"Befehl nicht ausfuehrbar: {e}")
+    if res.returncode:
+        raise RuntimeError((res.stderr.strip() or f"Exit-Code {res.returncode}").splitlines()[-1][:80])
+    return res.stdout.splitlines()
 
 
 def fetch_bvg():
@@ -219,6 +272,8 @@ SOURCES = {
     "wetter": Src(fetch_wetter, 600),
     "bvg": Src(fetch_bvg, 30),
     "k8s": Src(fetch_k8s, 30),
+    "desktop": Src(fetch_desktop, 0.5),
+    "terminal": Src(fetch_term, 5),
 }
 
 
@@ -349,11 +404,15 @@ def page_system(d, W, H, top, bot):
     return f"IP {m['ip']}"
 
 
+def ctext(d, cx, cw, y, txt, f, fill):
+    d.text((cx + (cw - d.textlength(txt, font=f)) / 2, y), txt, font=f, fill=fill)
+
+
 def page_wetter(d, W, H, top, bot):
     pad = max(4, W // 60)
     f_s = font(max(9, H // 23))
     f_m = font(max(11, H // 17))
-    f_xl = font(max(20, H // 3))
+    f_xl = font(max(20, H // 4))
     data, err, ts = SOURCES["wetter"].get()
     if data is None:
         d.text((pad, top), fit(d, err or "lade Wetterdaten …", f_s, W - 2 * pad), font=f_s, fill=RED if err else DIM)
@@ -369,6 +428,31 @@ def page_wetter(d, W, H, top, bot):
                  f"Feuchte {data['feuchte']:.0f} %"):
         d.text((x, y), line, font=f_s, fill=DIM)
         y += lh(f_s)
+    ysep = max(y, top + lh(f_xl)) + pad // 2
+    d.line([pad, ysep, W - pad, ysep], fill=GRID)
+    tag = data.get("tag", {})
+    y = ysep + pad // 2
+    if tag.get("min") is not None:
+        regen = tag.get("regen")
+        summ = f"Heute {tag['min']:.0f} – {tag['max']:.0f} °C"
+        if regen is not None:
+            summ += f"  ·  Regen bis {regen:.0f} %"
+        d.text((pad, y), fit(d, summ, f_m, W - 2 * pad), font=f_m, fill=WHITE)
+        y += lh(f_m)
+        sonne = tag.get("sonne") or (None, None)
+        if sonne[0] and sonne[1]:
+            d.text((pad, y), f"Sonne {sonne[0]} bis {sonne[1]}", font=f_s, fill=DIM)
+        y += lh(f_s) + 2
+    stunden = data.get("stunden", [])
+    if stunden:
+        colw = (W - 2 * pad) // len(stunden)
+        for i, s in enumerate(stunden):
+            cx = pad + i * colw
+            ctext(d, cx, colw, y, f"{s['h']:02d}", f_s, DIM)
+            t = "–" if s["temp"] is None else f"{s['temp']:.0f}°"
+            ctext(d, cx, colw, y + lh(f_s), t, f_m, WHITE)
+            p = "–" if s["regen"] is None else f"{s['regen']:.0f}%"
+            ctext(d, cx, colw, y + lh(f_s) + lh(f_m), p, f_s, ACCENT if (s["regen"] or 0) >= 40 else DIM)
     if err:
         d.text((pad, bot - lh(f_s)), fit(d, f"Fehler: {err}", f_s, W - 2 * pad), font=f_s, fill=RED)
     stand = datetime.datetime.fromtimestamp(ts).strftime("%H:%M") if ts else "--:--"
@@ -445,7 +529,33 @@ def page_k8s(d, W, H, top, bot):
     return f"Cluster  ·  Stand {stand}"
 
 
-PAGE_FUNCS = {"system": page_system, "wetter": page_wetter, "bvg": page_bvg, "k8s": page_k8s}
+def page_terminal(d, W, H, top, bot):
+    pad = max(4, W // 60)
+    f_s = font(max(9, H // 24), mono=True)
+    f_m = font(max(11, H // 17))
+    step = lh(f_s)
+    data, err, ts = SOURCES["terminal"].get()
+    d.text((pad, top), fit(d, f"$ {TERM_CMD}", f_s, W - 2 * pad), font=f_s, fill=GREEN)
+    if data is None:
+        d.text((pad, top + step), fit(d, err or "lade Ausgabe …", f_s, W - 2 * pad), font=f_s,
+               fill=RED if err else DIM)
+        return "Terminal"
+    rows = max(0, (bot - top) // step - 1)
+    y = top + step
+    for ln in data[-rows:] if rows else []:
+        d.text((pad, y), fit(d, ln, f_s, W - 2 * pad), font=f_s, fill=WHITE)
+        y += step
+    stand = datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else "--:--:--"
+    return f"{len(data)} Zeilen  ·  Stand {stand}"
+
+
+def page_desktop(d, W, H, top, bot):
+    # Wird in frame_for direkt als Spiegelbild gezeichnet; diese Funktion nur als Platzhalter
+    return "Desktop"
+
+
+PAGE_FUNCS = {"system": page_system, "wetter": page_wetter, "bvg": page_bvg, "k8s": page_k8s,
+              "desktop": page_desktop, "terminal": page_terminal}
 
 
 def render(name, W, H, idx, n):
@@ -465,7 +575,29 @@ def render(name, W, H, idx, n):
     return img
 
 
+def desktop_frame(fw, fh, idx, n):
+    data, err, ts = SOURCES["desktop"].get()
+    img = Image.new("RGB", (fw, fh), (0, 0, 0))
+    if data is None:
+        dd = ImageDraw.Draw(img)
+        f_s = font(max(9, fh // 23))
+        dd.text((4, 4), fit(dd, err or "Desktop wird geladen …", f_s, fw - 8), font=f_s,
+                fill=RED if err else DIM)
+    else:
+        src = data.rotate(ROTATE, expand=True) if ROTATE in (90, 270) else data
+        scale = min(fw / src.width, fh / src.height)
+        nw, nh = max(1, round(src.width * scale)), max(1, round(src.height * scale))
+        img.paste(src.resize((nw, nh), Image.BILINEAR), ((fw - nw) // 2, (fh - nh) // 2))
+    dd = ImageDraw.Draw(img)
+    for i in range(n):
+        cx = fw - 6 - (n - 1 - i) * 7
+        dd.ellipse([cx - 2, fh - 8, cx + 2, fh - 4], fill=WHITE if i == idx else GRID)
+    return img
+
+
 def frame_for(name, fw, fh, idx, n):
+    if name == "desktop":
+        return desktop_frame(fw, fh, idx, n)
     if ROTATE in (90, 270):
         img = render(name, fh, fw, idx, n).rotate(ROTATE, expand=True)
     else:

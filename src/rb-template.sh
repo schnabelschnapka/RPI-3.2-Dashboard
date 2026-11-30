@@ -59,7 +59,7 @@ choose_mode() {
   if [[ -z "$MODE" ]]; then
     if [[ -t 0 ]]; then
       echo "Welche Variante soll auf dem 3,2-Zoll-Display laufen?"
-      echo "  1) Dashboard  - CPU, Temperatur, RAM, Speicher, IP, Uhrzeit"
+      echo "  1) Dashboard  - System, Wetter, Abfahrten, Kubernetes, Desktop, Terminal (Taste wechselt)"
       echo "  2) Desktop    - Spiegel des HDMI-Desktops (langsam, etwa 1-2 Bilder pro Sekunde)"
       local ans=""
       read -r -p "Auswahl [1/2]: " ans
@@ -81,7 +81,7 @@ install_packages() {
   if [[ -n "${SKIP_APT:-}" ]]; then warn "SKIP_APT gesetzt: keine Paketinstallation"; return 0; fi
   export DEBIAN_FRONTEND=noninteractive
   local pk=(python3-pil python3-numpy fonts-dejavu-core unzip CURL_PKG CA_PKG)
-  [[ "$MODE" == mirror ]] && pk+=(grim)
+  pk+=(grim)
   mkdir -p /etc/rb-tft32
   PKG_MGR update -qq >/dev/null 2>&1 || warn "Paketlisten konnten nicht aktualisiert werden, versuche Installation trotzdem"
   if PKG_MGR install -y -qq "${pk[@]}" >/dev/null 2>&1; then
@@ -242,6 +242,10 @@ PYCMD
 }
 
 write_mode_files() {
+  local uid sock
+  uid=$(id -u "$TARGET_USER" 2>/dev/null) || die "Benutzer $TARGET_USER unbekannt."
+  sock=$(ls "/run/user/$uid" 2>/dev/null | grep -E '^wayland-[0-9]+$' | head -n 1)
+  sock="${sock:-wayland-0}"
   if [[ "$MODE" == dashboard ]]; then
     cat > "$PY_DASH" <<'PYDASH'
 @@DASH@@
@@ -255,7 +259,11 @@ After=multi-user.target
 [Service]
 Environment=ROTATE=0
 Environment=INTERVAL=1
-Environment=PAGES=system,wetter,bvg,k8s
+Environment=PAGES=system,wetter,bvg,k8s,desktop,terminal
+Environment=DESK_USER=$TARGET_USER
+Environment=XDG_RUNTIME_DIR=/run/user/$uid
+Environment=WAYLAND_DISPLAY=$sock
+Environment=GRIM_SCALE=0.5
 Environment="WETTER_LAT=52.5416"
 Environment="WETTER_LON=13.3495"
 Environment="WETTER_ORT=Wedding 13353"
@@ -271,10 +279,6 @@ WantedBy=multi-user.target
 EOF
     ok "Dashboard geschrieben: $PY_DASH"
   else
-    local uid sock
-    uid=$(id -u "$TARGET_USER" 2>/dev/null) || die "Benutzer $TARGET_USER unbekannt."
-    sock=$(ls "/run/user/$uid" 2>/dev/null | grep -E '^wayland-[0-9]+$' | head -n 1)
-    sock="${sock:-wayland-0}"
     cat > "$PY_MIRROR" <<'PYMIRROR'
 @@MIRROR@@
 PYMIRROR
@@ -310,7 +314,7 @@ cmd_install() {
   info "System pruefen"
   check_platform
   choose_mode
-  if [[ "$MODE" == mirror ]]; then resolve_user; fi
+  resolve_user
   install_packages
   fetch_overlay
   cleanup_old install
