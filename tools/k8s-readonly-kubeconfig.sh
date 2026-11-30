@@ -11,6 +11,9 @@ command -v kubectl >/dev/null 2>&1 || K="k3s kubectl"
 [[ $EUID -eq 0 ]] || { echo "Bitte mit sudo ausfuehren."; exit 1; }
 $K -n "$NS" create serviceaccount "$SA" >/dev/null 2>&1 || true
 $K create clusterrolebinding "$SA-view" --clusterrole=view --serviceaccount="$NS:$SA" >/dev/null 2>&1 || true
+# view erlaubt keine Nodes und keine Metriken; dafuer eine eigene Rolle
+$K create clusterrole "$SA-nodes" --verb=get,list,watch --resource=nodes,nodes.metrics.k8s.io >/dev/null 2>&1 || true
+$K create clusterrolebinding "$SA-nodes" --clusterrole="$SA-nodes" --serviceaccount="$NS:$SA" >/dev/null 2>&1 || true
 TOKEN=$($K -n "$NS" create token "$SA" --duration=8760h)
 CA=$(grep certificate-authority-data /etc/rancher/k3s/k3s.yaml | head -n 1 | awk '{print $2}')
 umask 077

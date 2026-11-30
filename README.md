@@ -18,11 +18,11 @@ Installation des Joy-IT **RB-TFT3.2 V2** (3,2 Zoll, 320×240, Controller SSD1289
 | Seite | Inhalt | Quelle |
 |---|---|---|
 | System | CPU gesamt und je Kern, Temperatur, Takt, Last, RAM, Speicher | lokal |
-| Wetter | Temperatur, Beschreibung, gefühlt, Wind, Feuchte, Tageswerte (min/max, Regenwahrscheinlichkeit, Sonne) und Stundenstrip | Open-Meteo (ohne Schlüssel) |
+| Wetter | Wettersymbol, Temperatur, gefühlt, Wind, Feuchte, Tageswerte, Stundenstrip und Vorschau für morgen | Open-Meteo (ohne Schlüssel) |
 | Abfahrten | nächste Abfahrten einer Haltestelle, Verspätung, Ausfall | BVG über transport.rest (ohne Schlüssel) |
-| Kubernetes | Nodes mit Status, CPU und RAM, Pods je Namespace, Problem-Pods | kubectl mit Leserechten |
+| Kubernetes | Live: CPU und RAM des gesamten Clusters, dann Nodes mit Status, CPU und RAM, Pods je Namespace, Problem-Pods (Aktualisierung alle 5 s) | kubectl mit Leserechten, Metriken über metrics-server |
 | Desktop | Spiegel des HDMI-Desktops, Seitenpunkte im Eck | `grim` als Desktop-Benutzer |
-| Terminal | Nur-Lese-Ansicht der Ausgabe eines Befehls (Standard: letzte Journal-Zeilen), Variable `TERM_CMD` | lokal |
+| Terminal | Echte Anmeldung (`login`) mit Benutzer und Passwort, Eingabe über USB-Tastatur (deutsches Layout), Verlauf mit Shift+Bild ↑/↓ | lokal, Sitzung nach 5 Minuten ohne Eingabe beendet |
 
 **Taste GPIO 18:** Tipp = nächste Seite, halten (≥ 1 s) = Display aus/an.
 

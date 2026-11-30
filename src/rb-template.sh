@@ -260,6 +260,7 @@ After=multi-user.target
 Environment=ROTATE=0
 Environment=INTERVAL=1
 Environment=PAGES=system,wetter,bvg,k8s,desktop,terminal
+Environment=TERM_IDLE=300
 Environment=DESK_USER=$TARGET_USER
 Environment=XDG_RUNTIME_DIR=/run/user/$uid
 Environment=WAYLAND_DISPLAY=$sock

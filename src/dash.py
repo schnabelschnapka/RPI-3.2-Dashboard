@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # rb-tft32-dash.py - Seiten auf dem 3,2-Zoll-Display: System, Wetter, BVG-Abfahrten, Kubernetes, Desktop, Terminal.
 # Taste an GPIO 18: Tipp = naechste Seite, halten = Display aus/an.
-import datetime, glob, io, json, mmap, os, shlex, shutil, socket, struct, subprocess, threading, time, urllib.request
+import codecs, datetime, fcntl, glob, io, json, math, mmap, os, pty, select, shutil, signal, socket, struct, subprocess, termios, threading, time, urllib.request
 from PIL import Image, ImageDraw, ImageFont
 
 try:
@@ -27,7 +27,6 @@ LONG_PRESS = float(os.environ.get("LONG_PRESS", "1.0"))
 DESK_USER = os.environ.get("DESK_USER", "")
 GRIM = os.environ.get("GRIM", "grim")
 GRIM_SCALE = os.environ.get("GRIM_SCALE", "0.5")
-TERM_CMD = os.environ.get("TERM_CMD", "journalctl -n 200 --no-pager -o cat")
 FC_HOURS = (6, 9, 12, 15, 18, 21)
 PREVIEW = os.environ.get("PREVIEW", "")
 PREVIEW_PAGE = os.environ.get("PREVIEW_PAGE", "system")
@@ -142,29 +141,30 @@ def fetch_wetter():
     url = (f"https://api.open-meteo.com/v1/forecast?latitude={WETTER_LAT}&longitude={WETTER_LON}"
            "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"
            "&hourly=temperature_2m,precipitation_probability"
-           "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset"
-           "&forecast_days=1&timezone=Europe%2FBerlin")
+           "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code,sunrise,sunset"
+           "&forecast_days=2&timezone=Europe%2FBerlin")
     data = http_json(url)
     c = data["current"]
     hz, dl = data.get("hourly", {}), data.get("daily", {})
     temps, regen = hz.get("temperature_2m", []), hz.get("precipitation_probability", [])
 
-    def first(key):
-        vals = dl.get(key) or [None]
-        return vals[0]
+    def day(key, i):
+        vals = dl.get(key) or []
+        return vals[i] if i < len(vals) else None
 
     def at(lst, i):
         return lst[i] if i < len(lst) else None
 
-    def hhmm(iso):
-        return iso[11:16] if iso else None
+    def tag(i):
+        sr, ss = day("sunrise", i), day("sunset", i)
+        return {"min": day("temperature_2m_min", i), "max": day("temperature_2m_max", i),
+                "regen": day("precipitation_probability_max", i), "code": day("weather_code", i),
+                "sonne": (sr[11:16] if sr else None, ss[11:16] if ss else None)}
 
     return {"temp": c["temperature_2m"], "gefuehlt": c["apparent_temperature"],
             "feuchte": c["relative_humidity_2m"], "wind": c["wind_speed_10m"],
-            "text": WMO.get(c["weather_code"], "Unbekannt"),
-            "tag": {"min": first("temperature_2m_min"), "max": first("temperature_2m_max"),
-                    "regen": first("precipitation_probability_max"),
-                    "sonne": (hhmm(first("sunrise")), hhmm(first("sunset")))},
+            "code": c["weather_code"], "text": WMO.get(c["weather_code"], "Unbekannt"),
+            "tag": tag(0), "morgen": tag(1),
             "stunden": [{"h": h, "temp": at(temps, h), "regen": at(regen, h)} for h in FC_HOURS]}
 
 
@@ -182,16 +182,6 @@ def fetch_desktop():
         msg = res.stderr.decode(errors="replace").strip().splitlines()
         raise RuntimeError((msg[-1] if msg else f"grim Exit-Code {res.returncode}")[:80])
     return Image.open(io.BytesIO(res.stdout)).convert("RGB")
-
-
-def fetch_term():
-    try:
-        res = subprocess.run(shlex.split(TERM_CMD), capture_output=True, text=True, timeout=15)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
-        raise RuntimeError(f"Befehl nicht ausfuehrbar: {e}")
-    if res.returncode:
-        raise RuntimeError((res.stderr.strip() or f"Exit-Code {res.returncode}").splitlines()[-1][:80])
-    return res.stdout.splitlines()
 
 
 def fetch_bvg():
@@ -235,22 +225,59 @@ def kubectl(*args):
     return res.stdout
 
 
+QTY_UNITS = [("Ki", 1024), ("Mi", 1024 ** 2), ("Gi", 1024 ** 3), ("Ti", 1024 ** 4),
+             ("k", 1e3), ("M", 1e6), ("G", 1e9), ("T", 1e12), ("m", 1e-3), ("u", 1e-6), ("n", 1e-9)]
+
+
+def qty(s):
+    # Kubernetes-Mengen: "250m", "1234567n", "3880000Ki", "4" -> Zahl in Basiseinheit
+    if s in (None, ""):
+        return None
+    s = str(s)
+    for suf, mul in QTY_UNITS:
+        if s.endswith(suf):
+            return float(s[:-len(suf)]) * mul
+    return float(s)
+
+
+def k8s_totals(nodes_json, metrics_json):
+    usage = {}
+    if metrics_json:
+        for it in metrics_json.get("items", []):
+            u = it.get("usage", {})
+            usage[it["metadata"]["name"]] = (qty(u.get("cpu")), qty(u.get("memory")))
+    nodes, uc_sum, ac_sum, um_sum, am_sum = [], 0.0, 0.0, 0.0, 0.0
+    for n in nodes_json.get("items", []):
+        name = n["metadata"]["name"]
+        ready = any(c.get("type") == "Ready" and c.get("status") == "True"
+                    for c in n["status"].get("conditions", []))
+        a = n["status"].get("allocatable", {})
+        ac, am = qty(a.get("cpu")), qty(a.get("memory"))
+        uc, um = usage.get(name, (None, None))
+        cpu = 100.0 * uc / ac if uc is not None and ac else None
+        ram = 100.0 * um / am if um is not None and am else None
+        nodes.append({"name": name, "ready": ready, "cpu": cpu, "ram": ram})
+        if uc is not None and ac:
+            uc_sum, ac_sum = uc_sum + uc, ac_sum + ac
+        if um is not None and am:
+            um_sum, am_sum = um_sum + um, am_sum + am
+    nodes.sort(key=lambda x: x["name"])
+    cluster = {
+        "cpu": 100.0 * uc_sum / ac_sum if ac_sum else None,
+        "ram": 100.0 * um_sum / am_sum if am_sum else None,
+        "cpu_txt": f"{uc_sum:.1f} von {ac_sum:.0f} Kernen" if ac_sum else "",
+        "ram_txt": f"{um_sum / 1024 ** 3:.1f} von {am_sum / 1024 ** 3:.1f} GB" if am_sum else "",
+    }
+    return nodes, cluster
+
+
 def fetch_k8s():
-    nodes = []
-    for n in json.loads(kubectl("get", "nodes", "-o", "json"))["items"]:
-        ready = next((c["status"] for c in n["status"]["conditions"] if c["type"] == "Ready"), "?")
-        nodes.append({"name": n["metadata"]["name"], "ready": ready == "True", "cpu": "", "ram": ""})
+    nodes_json = json.loads(kubectl("get", "nodes", "-o", "json"))
     try:
-        top = {}
-        for line in kubectl("top", "nodes", "--no-headers").splitlines():
-            p = line.split()
-            if len(p) >= 5:
-                top[p[0]] = (p[2], p[4])
-        for n in nodes:
-            if n["name"] in top:
-                n["cpu"], n["ram"] = top[n["name"]]
-    except RuntimeError:
-        pass
+        metrics = json.loads(kubectl("get", "--raw", "/apis/metrics.k8s.io/v1beta1/nodes"))
+    except (RuntimeError, ValueError):
+        metrics = None
+    nodes, cluster = k8s_totals(nodes_json, metrics)
     pods = json.loads(kubectl("get", "pods", "-A", "-o", "json"))["items"]
     per_ns, problems = {}, []
     for p in pods:
@@ -265,15 +292,15 @@ def fetch_k8s():
         if phase in ("Failed", "Unknown", "Pending") or reason:
             problems.append({"name": f"{ns}/{p['metadata']['name']}", "why": reason or phase, "restarts": restarts})
     ns_top = sorted(per_ns.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
-    return {"nodes": nodes, "total": len(pods), "ns": ns_top, "problems": problems[:3], "nprob": len(problems)}
+    return {"nodes": nodes, "cluster": cluster, "total": len(pods), "ns": ns_top,
+            "problems": problems[:3], "nprob": len(problems)}
 
 
 SOURCES = {
     "wetter": Src(fetch_wetter, 600),
     "bvg": Src(fetch_bvg, 30),
-    "k8s": Src(fetch_k8s, 30),
+    "k8s": Src(fetch_k8s, 5),
     "desktop": Src(fetch_desktop, 0.5),
-    "terminal": Src(fetch_term, 5),
 }
 
 
@@ -408,51 +435,121 @@ def ctext(d, cx, cw, y, txt, f, fill):
     d.text((cx + (cw - d.textlength(txt, font=f)) / 2, y), txt, font=f, fill=fill)
 
 
+def ell(d, cx, cy, r, fill):
+    d.ellipse([int(cx - r), int(cy - r), int(cx + r), int(cy + r)], fill=fill)
+
+
+def wolke(d, x, y, s, col=(190, 200, 212)):
+    def c(cx, cy, r):
+        ell(d, x + cx * s, y + cy * s, r * s, col)
+    c(0.32, 0.55, 0.20)
+    c(0.55, 0.42, 0.27)
+    c(0.78, 0.58, 0.18)
+    d.rectangle([int(x + 0.14 * s), int(y + 0.55 * s), int(x + 0.82 * s), int(y + 0.76 * s)], fill=col)
+
+
+def sonne(d, cx, cy, r):
+    ell(d, cx, cy, r, YELLOW)
+    for k in range(8):
+        a = k * math.pi / 4
+        d.line([cx + math.cos(a) * (r + 2), cy + math.sin(a) * (r + 2),
+                cx + math.cos(a) * (r + 2 + r * 0.6), cy + math.sin(a) * (r + 2 + r * 0.6)],
+               fill=YELLOW, width=2)
+
+
+REGEN_CODES = set(range(51, 68)) | {80, 81, 82}
+SCHNEE_CODES = set(range(71, 78)) | {85, 86}
+GEWITTER_CODES = set(range(95, 100))
+
+
+def wetter_icon(d, x, y, s, code):
+    code = code or 0
+    w = max(2, s // 16)
+    if code in (0, 1):
+        sonne(d, x + s / 2, y + s / 2, s * 0.22)
+    elif code == 2:
+        sonne(d, x + s * 0.36, y + s * 0.36, s * 0.16)
+        wolke(d, x, y + s * 0.06, s)
+    elif code in (45, 48):
+        wolke(d, x, y - s * 0.12, s)
+        for k in range(2):
+            yy = y + s * (0.76 + 0.12 * k)
+            d.line([x + s * 0.18, yy, x + s * 0.82, yy], fill=DIM, width=w)
+    elif code in REGEN_CODES:
+        wolke(d, x, y - s * 0.12, s)
+        for xx in (0.3, 0.5, 0.7):
+            d.line([x + xx * s, y + s * 0.70, x + (xx - 0.07) * s, y + s * 0.92], fill=ACCENT, width=w)
+    elif code in SCHNEE_CODES:
+        wolke(d, x, y - s * 0.12, s)
+        for xx in (0.3, 0.5, 0.7):
+            ell(d, x + xx * s, y + s * 0.84, max(2, s // 14), WHITE)
+    elif code in GEWITTER_CODES:
+        wolke(d, x, y - s * 0.12, s)
+        blitz = [(0.52, 0.62), (0.40, 0.80), (0.50, 0.80), (0.44, 0.97), (0.62, 0.74), (0.51, 0.74)]
+        d.polygon([(x + bx * s, y + by * s) for bx, by in blitz], fill=YELLOW)
+    else:
+        wolke(d, x, y, s)
+
+
 def page_wetter(d, W, H, top, bot):
     pad = max(4, W // 60)
     f_s = font(max(9, H // 23))
     f_m = font(max(11, H // 17))
     f_xl = font(max(20, H // 4))
+    isz = max(40, H // 5)
     data, err, ts = SOURCES["wetter"].get()
     if data is None:
         d.text((pad, top), fit(d, err or "lade Wetterdaten …", f_s, W - 2 * pad), font=f_s, fill=RED if err else DIM)
         return f"{WETTER_ORT}  ·  Stand --:--"
+    wetter_icon(d, W - pad - isz, top, isz, data.get("code"))
     t = f"{data['temp']:.0f} °C"
     d.text((pad, top), t, font=f_xl, fill=color_temp(data["temp"]))
     x = pad + d.textlength(t, font=f_xl) + pad
-    maxw = W - x - pad
+    maxw = W - pad - isz - pad - x
     y = top + pad // 2
     d.text((x, y), fit(d, data["text"], f_m, maxw), font=f_m, fill=WHITE)
     y += lh(f_m)
     for line in (f"gefühlt {data['gefuehlt']:.0f} °C", f"Wind {data['wind']:.0f} km/h",
                  f"Feuchte {data['feuchte']:.0f} %"):
-        d.text((x, y), line, font=f_s, fill=DIM)
+        d.text((x, y), fit(d, line, f_s, maxw), font=f_s, fill=DIM)
         y += lh(f_s)
-    ysep = max(y, top + lh(f_xl)) + pad // 2
+    ysep = max(y, top + lh(f_xl), top + isz) + pad // 2
     d.line([pad, ysep, W - pad, ysep], fill=GRID)
     tag = data.get("tag", {})
     y = ysep + pad // 2
     if tag.get("min") is not None:
-        regen = tag.get("regen")
         summ = f"Heute {tag['min']:.0f} – {tag['max']:.0f} °C"
-        if regen is not None:
-            summ += f"  ·  Regen bis {regen:.0f} %"
+        if tag.get("regen") is not None:
+            summ += f"  ·  Regen bis {tag['regen']:.0f} %"
         d.text((pad, y), fit(d, summ, f_m, W - 2 * pad), font=f_m, fill=WHITE)
         y += lh(f_m)
-        sonne = tag.get("sonne") or (None, None)
-        if sonne[0] and sonne[1]:
-            d.text((pad, y), f"Sonne {sonne[0]} bis {sonne[1]}", font=f_s, fill=DIM)
+        sonne_t = tag.get("sonne") or (None, None)
+        if sonne_t[0] and sonne_t[1]:
+            d.text((pad, y), f"Sonne {sonne_t[0]} bis {sonne_t[1]}", font=f_s, fill=DIM)
         y += lh(f_s) + 2
     stunden = data.get("stunden", [])
     if stunden:
         colw = (W - 2 * pad) // len(stunden)
-        for i, s in enumerate(stunden):
+        for i, st in enumerate(stunden):
             cx = pad + i * colw
-            ctext(d, cx, colw, y, f"{s['h']:02d}", f_s, DIM)
-            t = "–" if s["temp"] is None else f"{s['temp']:.0f}°"
-            ctext(d, cx, colw, y + lh(f_s), t, f_m, WHITE)
-            p = "–" if s["regen"] is None else f"{s['regen']:.0f}%"
-            ctext(d, cx, colw, y + lh(f_s) + lh(f_m), p, f_s, ACCENT if (s["regen"] or 0) >= 40 else DIM)
+            ctext(d, cx, colw, y, f"{st['h']:02d}", f_s, DIM)
+            tt = "–" if st["temp"] is None else f"{st['temp']:.0f}°"
+            ctext(d, cx, colw, y + lh(f_s), tt, f_m, WHITE)
+            pr = "–" if st["regen"] is None else f"{st['regen']:.0f}%"
+            ctext(d, cx, colw, y + lh(f_s) + lh(f_m), pr, f_s, ACCENT if (st["regen"] or 0) >= 40 else DIM)
+        y += lh(f_s) + lh(f_m) + lh(f_s)
+    morgen = data.get("morgen", {})
+    if morgen.get("min") is not None and morgen.get("max") is not None:
+        ym = y + 2
+        d.line([pad, ym, W - pad, ym], fill=GRID)
+        ym += 4
+        isz2 = max(18, H // 12)
+        wetter_icon(d, pad, ym, isz2, morgen.get("code"))
+        txt = f"Morgen {morgen['min']:.0f} – {morgen['max']:.0f} °C"
+        if morgen.get("regen") is not None:
+            txt += f"  ·  Regen {morgen['regen']:.0f} %"
+        d.text((pad + isz2 + 6, ym + (isz2 - lh(f_m)) // 2), fit(d, txt, f_m, W - 2 * pad - isz2 - 6),
+               font=f_m, fill=WHITE)
     if err:
         d.text((pad, bot - lh(f_s)), fit(d, f"Fehler: {err}", f_s, W - 2 * pad), font=f_s, fill=RED)
     stand = datetime.datetime.fromtimestamp(ts).strftime("%H:%M") if ts else "--:--"
@@ -501,23 +598,38 @@ def page_k8s(d, W, H, top, bot):
         d.text((pad, top), fit(d, err or "lade Cluster-Daten …", f_s, W - 2 * pad), font=f_s, fill=RED if err else DIM)
         d.text((pad, top + lh(f_s)), fit(d, f"erwartet: {K8S_CONFIG}", f_s, W - 2 * pad), font=f_s, fill=DIM)
         return "Cluster"
+    cl = data["cluster"]
+    bh = max(6, H // 36)
+    colw = (W - 2 * pad - pad) // 2
     y = top
+    for i, (lab, pct, txt) in enumerate((("CPU", cl["cpu"], cl["cpu_txt"]), ("RAM", cl["ram"], cl["ram_txt"]))):
+        x = pad + i * (colw + pad)
+        head = f"{lab}  {pct:.0f} %" if pct is not None else f"{lab}  –"
+        d.text((x, y), head, font=f_m, fill=color_pct(pct) if pct is not None else DIM)
+        bar(d, x, y + lh(f_m), colw, bh, pct or 0)
+        d.text((x, y + lh(f_m) + bh + 2), fit(d, txt or "keine Metriken", f_s, colw), font=f_s, fill=DIM)
+    y += lh(f_m) + bh + lh(f_s) + 6
+    d.line([pad, y - 3, W - pad, y - 3], fill=GRID)
     for n in data["nodes"]:
         if y + lh(f_m) > bot:
             break
         d.ellipse([pad, y + 5, pad + 7, y + 12], fill=GREEN if n["ready"] else RED)
-        val = f"CPU {n['cpu'] or '-'}  RAM {n['ram'] or '-'}"
+        val = (f"CPU {n['cpu']:.0f}%  RAM {n['ram']:.0f}%"
+               if n["cpu"] is not None and n["ram"] is not None else "keine Metriken")
         vw = d.textlength(val, font=f_s)
         d.text((pad + 14, y), fit(d, n["name"], f_m, W - 2 * pad - 14 - vw - 6), font=f_m, fill=WHITE)
         d.text((W - pad - vw, y + 2), val, font=f_s, fill=DIM)
         y += lh(f_m)
     pr = RED if data["nprob"] else GREEN
-    d.text((pad, y), f"Pods gesamt {data['total']}   Probleme {data['nprob']}", font=f_s, fill=pr)
-    y += lh(f_s) + 2
-    colw = (W - 2 * pad) // 2
+    if y + lh(f_s) <= bot:
+        d.text((pad, y), f"Pods gesamt {data['total']}   Probleme {data['nprob']}", font=f_s, fill=pr)
+        y += lh(f_s) + 2
+    colw2 = (W - 2 * pad) // 2
     for i, (ns, cnt) in enumerate(data["ns"]):
-        x = pad + (i % 2) * colw
-        d.text((x, y + (i // 2) * lh(f_s)), fit(d, f"{ns} {cnt}", f_s, colw - 6), font=f_s, fill=DIM)
+        yy = y + (i // 2) * lh(f_s)
+        if yy + lh(f_s) > bot:
+            break
+        d.text((pad + (i % 2) * colw2, yy), fit(d, f"{ns} {cnt}", f_s, colw2 - 6), font=f_s, fill=DIM)
     y += ((len(data["ns"]) + 1) // 2) * lh(f_s) + 2
     for p in data["problems"]:
         if y + lh(f_s) > bot:
@@ -525,28 +637,517 @@ def page_k8s(d, W, H, top, bot):
         txt = f"{p['name']}  {p['why']}  R{p['restarts']}"
         d.text((pad, y), fit(d, txt, f_s, W - 2 * pad), font=f_s, fill=YELLOW)
         y += lh(f_s)
-    stand = datetime.datetime.fromtimestamp(ts).strftime("%H:%M") if ts else "--:--"
-    return f"Cluster  ·  Stand {stand}"
+    stand = datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else "--:--:--"
+    return f"Cluster live  ·  Stand {stand}"
+
+
+# ---------- Terminal mit Anmeldung (USB-Tastatur) ----------
+
+TERM_IDLE = float(os.environ.get("TERM_IDLE", "300"))
+LOGIN_CMD = os.environ.get("LOGIN_CMD", "")
+KBD_DEV = os.environ.get("KBD_DEV", "")
+EV_KEY, EV_FMT = 1, "llHHi"
+EV_SIZE = struct.calcsize(EV_FMT)
+DEF_FG = WHITE
+ANSI = [(0, 0, 0), (205, 49, 49), (13, 188, 121), (229, 229, 16), (36, 114, 200), (188, 63, 188),
+        (17, 168, 205), (229, 229, 229), (102, 102, 102), (241, 76, 76), (35, 209, 139),
+        (245, 245, 67), (59, 142, 234), (214, 112, 214), (41, 184, 219), (255, 255, 255)]
+CUR = {"page": ""}
+SHELL = None
+KEYS = None
+
+
+class Emu:
+    # Kleiner VT100/xterm-Emulator: Schrift, Cursor, Loeschen, Scrollen, Farben, Verlauf
+    def __init__(self, cols, rows):
+        self.hist, self.view, self.reply = [], 0, bytearray()
+        self.resize(cols, rows)
+
+    def resize(self, cols, rows):
+        # Inhalt bleibt erhalten; ueberzaehlige Zeilen oben wandern in den Verlauf
+        old = getattr(self, "grid", None)
+        self.cols, self.rows = max(20, cols), max(5, rows)
+        if old is None:
+            self.grid = [self._blank() for _ in range(self.rows)]
+            self.x = self.y = 0
+        else:
+            while len(old) > self.rows:
+                self.hist.append(old.pop(0))
+                self.y = max(0, self.y - 1)
+            for row in old:
+                row[:] = (row + [(" ", DEF_FG)] * self.cols)[:self.cols]
+            self.grid = old + [self._blank() for _ in range(self.rows - len(old))]
+            self.x = min(self.x, self.cols - 1)
+            self.y = min(self.y, self.rows - 1)
+        self.fg, self.wrap, self.state, self.buf, self.priv = DEF_FG, False, "n", "", False
+        self.saved = (0, 0)
+
+    def _blank(self):
+        return [(" ", DEF_FG)] * self.cols
+
+    def visible(self):
+        if self.view <= 0:
+            return self.grid
+        allr = self.hist + self.grid
+        end = len(allr) - self.view
+        part = allr[max(0, end - self.rows):max(0, end)]
+        return [self._blank()] * (self.rows - len(part)) + part
+
+    def feed(self, text):
+        for ch in text:
+            getattr(self, "_" + self.state)(ch)
+
+    def _n(self, ch):
+        if ch == "\x1b":
+            self.state = "esc"
+        elif ch == "\r":
+            self.x, self.wrap = 0, False
+        elif ch in "\n\x0b\x0c":
+            self.lf()
+        elif ch == "\b":
+            self.x, self.wrap = max(0, self.x - 1), False
+        elif ch == "\t":
+            self.x, self.wrap = min(self.cols - 1, (self.x // 8 + 1) * 8), False
+        elif ch >= " " and ch != "\x7f":
+            self.put(ch)
+
+    def _esc(self, ch):
+        self.state = "n"
+        if ch == "[":
+            self.state, self.buf, self.priv = "csi", "", False
+        elif ch == "]":
+            self.state = "osc"
+        elif ch in "()":
+            self.state = "skip"
+        elif ch == "7":
+            self.saved = (self.x, self.y)
+        elif ch == "8":
+            self.x, self.y = self.saved
+        elif ch == "M":
+            self.ri()
+        elif ch == "c":
+            self.resize(self.cols, self.rows)
+
+    def _skip(self, ch):
+        self.state = "n"
+
+    def _osc(self, ch):
+        if ch == "\x07":
+            self.state = "n"
+        elif ch == "\x1b":
+            self.state = "oscesc"
+
+    def _oscesc(self, ch):
+        self.state = "n"
+
+    def _csi(self, ch):
+        if ch in "?>=!" and not self.buf:
+            self.priv = True
+        elif ch.isdigit() or ch in ";:":
+            self.buf += ch
+        elif "@" <= ch <= "~":
+            self.state = "n"
+            self.csi(ch)
+        elif ch == "\x1b":
+            self.state = "esc"
+
+    def csi(self, f):
+        ps = [int(p) if p.isdigit() else 0 for p in self.buf.split(";")] if self.buf else []
+
+        def p(i, d=1):
+            v = ps[i] if i < len(ps) else 0
+            return v if v else d
+
+        if f == "A":
+            self.y = max(0, self.y - p(0))
+        elif f == "B":
+            self.y = min(self.rows - 1, self.y + p(0))
+        elif f == "C":
+            self.x = min(self.cols - 1, self.x + p(0))
+        elif f == "D":
+            self.x = max(0, self.x - p(0))
+        elif f in "Hf":
+            self.y = min(self.rows - 1, p(0) - 1)
+            self.x = min(self.cols - 1, p(1) - 1)
+        elif f == "G":
+            self.x = min(self.cols - 1, p(0) - 1)
+        elif f == "d":
+            self.y = min(self.rows - 1, p(0) - 1)
+        elif f == "J":
+            self.erase_display(ps[0] if ps else 0)
+        elif f == "K":
+            self.erase_line(ps[0] if ps else 0)
+        elif f == "m":
+            self.sgr(ps or [0])
+        elif f == "@":
+            row = self.grid[self.y]
+            row[self.x:self.x] = [(" ", DEF_FG)] * p(0)
+            del row[self.cols:]
+        elif f == "P":
+            row = self.grid[self.y]
+            del row[self.x:self.x + p(0)]
+            row += [(" ", DEF_FG)] * (self.cols - len(row))
+        elif f == "X":
+            row = self.grid[self.y]
+            for i in range(self.x, min(self.cols, self.x + p(0))):
+                row[i] = (" ", DEF_FG)
+        elif f == "L":
+            for _ in range(min(p(0), self.rows - self.y)):
+                self.grid.pop()
+                self.grid.insert(self.y, self._blank())
+        elif f == "M":
+            for _ in range(min(p(0), self.rows - self.y)):
+                self.grid.pop(self.y)
+                self.grid.append(self._blank())
+        elif f == "S":
+            for _ in range(p(0)):
+                self.scroll()
+        elif f == "n" and ps and ps[0] == 6:
+            self.reply += f"\x1b[{self.y + 1};{self.x + 1}R".encode()
+        elif f == "c":
+            self.reply += b"\x1b[?6c"
+        elif f == "s":
+            self.saved = (self.x, self.y)
+        elif f == "u":
+            self.x, self.y = self.saved
+
+    def erase_display(self, m):
+        if m == 0:
+            self.erase_line(0)
+            for r in range(self.y + 1, self.rows):
+                self.grid[r] = self._blank()
+        elif m == 1:
+            for r in range(0, self.y):
+                self.grid[r] = self._blank()
+            self.erase_line(1)
+        else:
+            for r in range(self.rows):
+                self.grid[r] = self._blank()
+
+    def erase_line(self, m):
+        row = self.grid[self.y]
+        a, b = {0: (self.x, self.cols), 1: (0, self.x + 1), 2: (0, self.cols)}.get(m, (self.x, self.cols))
+        for i in range(a, b):
+            row[i] = (" ", DEF_FG)
+
+    def sgr(self, ps):
+        i = 0
+        while i < len(ps):
+            v = ps[i]
+            if v in (0, 39):
+                self.fg = DEF_FG
+            elif 30 <= v <= 37:
+                self.fg = ANSI[v - 30]
+            elif 90 <= v <= 97:
+                self.fg = ANSI[v - 82]
+            elif v in (38, 48):
+                if i + 1 < len(ps) and ps[i + 1] == 5:
+                    n = ps[i + 2] if i + 2 < len(ps) else 0
+                    if v == 38 and n < 16:
+                        self.fg = ANSI[n]
+                    i += 2
+                elif i + 1 < len(ps) and ps[i + 1] == 2:
+                    i += 4
+            i += 1
+
+    def put(self, ch):
+        if self.wrap:
+            self.wrap = False
+            self.x = 0
+            self.lf()
+        self.grid[self.y][self.x] = (ch, self.fg)
+        if self.x >= self.cols - 1:
+            self.wrap = True
+        else:
+            self.x += 1
+
+    def lf(self):
+        self.wrap = False
+        if self.y >= self.rows - 1:
+            self.scroll()
+        else:
+            self.y += 1
+
+    def ri(self):
+        if self.y == 0:
+            self.grid.pop()
+            self.grid.insert(0, self._blank())
+        else:
+            self.y -= 1
+
+    def scroll(self):
+        self.hist.append(self.grid.pop(0))
+        if len(self.hist) > 1000:
+            del self.hist[:len(self.hist) - 1000]
+        self.grid.append(self._blank())
+
+
+def _kill(pid):
+    # erst SIGHUP, dann SIGKILL an die ganze Sitzung, danach einsammeln
+    for sig in (signal.SIGHUP, signal.SIGKILL):
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            pass
+        t_end = time.time() + 1.0
+        while time.time() < t_end:
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    return
+            except ChildProcessError:
+                return
+            time.sleep(0.05)
+
+
+class Shell:
+    # Startet login im Pseudo-Terminal, haelt die Sitzung und wiederholt den Start nach Ende
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.emu, self.fd, self.pid = None, None, None
+        self.cols = self.rows = 0
+        self.last_key = time.time()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def size(self, cols, rows):
+        with self.lock:
+            if (cols, rows) == (self.cols, self.rows) and self.emu is not None:
+                return
+            self.cols, self.rows = cols, rows
+            if self.emu is None:
+                self.emu = Emu(cols, rows)
+            else:
+                self.emu.resize(cols, rows)
+            self._winsize()
+
+    def _winsize(self):
+        if self.fd is not None:
+            try:
+                fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, self.cols, 0, 0))
+            except OSError:
+                pass
+
+    def _spawn(self):
+        cmd = LOGIN_CMD or shutil.which("login") or "/bin/login"
+        cols, rows = self.cols, self.rows
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+                os.closerange(3, 256)
+                os.environ["TERM"] = "vt100"
+                os.execvp(cmd, [cmd])
+            finally:
+                os._exit(127)
+        return pid, fd
+
+    def _loop(self):
+        while True:
+            if self.emu is None:
+                time.sleep(0.2)
+                continue
+            pid, fd = self._spawn()
+            with self.lock:
+                self.pid, self.fd = pid, fd
+                self._winsize()
+            self.last_key = time.time()
+            dec = codecs.getincrementaldecoder("utf-8")("replace")
+            why = "Sitzung beendet"
+            while True:
+                try:
+                    ready, _, _ = select.select([fd], [], [], 1.0)
+                except (OSError, ValueError):
+                    break
+                if TERM_IDLE and time.time() - self.last_key > TERM_IDLE:
+                    why = "Gesperrt nach Inaktivität"
+                    break
+                if not ready:
+                    continue
+                try:
+                    data = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                with self.lock:
+                    self.emu.feed(dec.decode(data))
+                    if self.emu.reply:
+                        try:
+                            os.write(fd, bytes(self.emu.reply))
+                        except OSError:
+                            pass
+                        self.emu.reply.clear()
+            with self.lock:
+                self.emu.feed(f"\r\n[{why}]\r\n")
+                self.pid, self.fd = None, None
+            _kill(pid)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            time.sleep(1)
+
+    def write(self, data):
+        self.last_key = time.time()
+        with self.lock:
+            if self.fd is not None:
+                try:
+                    os.write(self.fd, data)
+                except OSError:
+                    pass
+            if self.emu is not None:
+                self.emu.view = 0
+
+    def page_scroll(self, up):
+        with self.lock:
+            if self.emu is None:
+                return
+            step = max(1, self.rows // 2) * (1 if up else -1)
+            self.emu.view = max(0, min(len(self.emu.hist), self.emu.view + step))
+
+
+SPECIAL = {1: b"\x1b", 14: b"\x7f", 15: b"\t", 28: b"\r", 96: b"\r", 111: b"\x1b[3~", 110: b"\x1b[2~",
+           102: b"\x1b[H", 107: b"\x1b[F", 104: b"\x1b[5~", 109: b"\x1b[6~", 103: b"\x1b[A",
+           108: b"\x1b[B", 106: b"\x1b[C", 105: b"\x1b[D"}
+LETTERS = {16: "q", 17: "w", 18: "e", 19: "r", 20: "t", 21: "z", 22: "u", 23: "i", 24: "o", 25: "p",
+           30: "a", 31: "s", 32: "d", 33: "f", 34: "g", 35: "h", 36: "j", 37: "k", 38: "l",
+           44: "y", 45: "x", 46: "c", 47: "v", 48: "b", 49: "n", 50: "m"}
+ALTGR_LETTER = {16: "@", 18: "€"}
+# Deutsches Tastaturlayout (QWERTZ): Linux-Taste -> (normal, Shift, AltGr)
+DE = {2: ("1", "!"), 3: ("2", '"', "²"), 4: ("3", "§", "³"), 5: ("4", "$"), 6: ("5", "%"),
+      7: ("6", "&"), 8: ("7", "/", "{"), 9: ("8", "(", "["), 10: ("9", ")", "]"), 11: ("0", "=", "}"),
+      12: ("ß", "?", "\\"), 13: ("´", "`"), 26: ("ü", "Ü"), 27: ("+", "*", "~"), 39: ("ö", "Ö"),
+      40: ("ä", "Ä"), 41: ("^", "°"), 43: ("#", "'"), 51: (",", ";"), 52: (".", ":"), 53: ("-", "_"),
+      57: (" ", " "), 86: ("<", ">", "|")}
+
+
+def translate(code, shift, ctrl, altgr, caps):
+    if code in SPECIAL:
+        return SPECIAL[code]
+    if code in LETTERS:
+        if altgr and code in ALTGR_LETTER:
+            return ALTGR_LETTER[code].encode("utf-8")
+        ch = LETTERS[code]
+        ch = ch.upper() if shift != caps else ch
+    elif code in DE:
+        e = DE[code]
+        if altgr and len(e) > 2:
+            ch = e[2]
+        elif shift and len(e) > 1:
+            ch = e[1]
+        else:
+            ch = e[0]
+    else:
+        return b""
+    if ctrl and len(ch) == 1 and ch.isascii() and ch.isalpha():
+        return bytes([ord(ch.upper()) - 64])
+    return ch.encode("utf-8")
+
+
+def find_kbd():
+    try:
+        txt = open("/proc/bus/input/devices", encoding="utf-8").read()
+    except OSError:
+        return None
+    for block in txt.split("\n\n"):
+        for line in block.splitlines():
+            if line.startswith("H: Handlers="):
+                hs = line.split("=", 1)[1].split()
+                if "kbd" in hs:
+                    ev = [h for h in hs if h.startswith("event")]
+                    if ev:
+                        return f"/dev/input/{ev[0]}"
+    return None
+
+
+class Keys(threading.Thread):
+    # Liest die USB-Tastatur und schickt die Zeichen an die Shell (nur auf der Terminal-Seite)
+    def __init__(self, shell, active):
+        super().__init__(daemon=True)
+        self.shell, self.active = shell, active
+        self.mods, self.caps, self.status = set(), False, ""
+
+    def run(self):
+        while True:
+            dev = KBD_DEV or find_kbd()
+            if not dev:
+                self.status = "keine USB-Tastatur"
+                time.sleep(3)
+                continue
+            try:
+                with open(dev, "rb", buffering=0) as f:
+                    self.status = ""
+                    while True:
+                        raw = f.read(EV_SIZE)
+                        if len(raw) < EV_SIZE:
+                            break
+                        _, _, typ, code, val = struct.unpack(EV_FMT, raw)
+                        if typ == EV_KEY:
+                            self.key(code, val)
+            except OSError as e:
+                self.status = f"Tastatur: {e.strerror or e}"
+            time.sleep(2)
+
+    def key(self, code, val):
+        if code in (42, 54, 29, 97, 56, 100):
+            if val == 1:
+                self.mods.add(code)
+            elif val == 0:
+                self.mods.discard(code)
+            return
+        if code == 58 and val == 1:
+            self.caps = not self.caps
+            return
+        if val not in (1, 2):
+            return
+        shift = bool(self.mods & {42, 54})
+        if code in (104, 109) and shift:
+            self.shell.page_scroll(code == 104)
+            return
+        if not self.active():
+            return
+        data = translate(code, shift, bool(self.mods & {29, 97}), 100 in self.mods, self.caps)
+        if data:
+            self.shell.write(data)
 
 
 def page_terminal(d, W, H, top, bot):
     pad = max(4, W // 60)
-    f_s = font(max(9, H // 24), mono=True)
-    f_m = font(max(11, H // 17))
-    step = lh(f_s)
-    data, err, ts = SOURCES["terminal"].get()
-    d.text((pad, top), fit(d, f"$ {TERM_CMD}", f_s, W - 2 * pad), font=f_s, fill=GREEN)
-    if data is None:
-        d.text((pad, top + step), fit(d, err or "lade Ausgabe …", f_s, W - 2 * pad), font=f_s,
-               fill=RED if err else DIM)
+    f_s = font(max(9, H // 23))
+    f = font(max(10, H // 22), mono=True)
+    if SHELL is None:
+        d.text((pad, top), "Terminal wird gestartet …", font=f_s, fill=DIM)
         return "Terminal"
-    rows = max(0, (bot - top) // step - 1)
-    y = top + step
-    for ln in data[-rows:] if rows else []:
-        d.text((pad, y), fit(d, ln, f_s, W - 2 * pad), font=f_s, fill=WHITE)
-        y += step
-    stand = datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S") if ts else "--:--:--"
-    return f"{len(data)} Zeilen  ·  Stand {stand}"
+    try:
+        asc, desc = f.getmetrics()
+        ch_h = asc + desc
+    except AttributeError:
+        ch_h = lh(f)
+    cw = d.textlength("M", font=f)
+    cols = max(20, int((W - 2 * pad) // cw))
+    rows = max(5, int((bot - top) // ch_h))
+    SHELL.size(cols, rows)
+    with SHELL.lock:
+        emu = SHELL.emu
+        grid = emu.visible()
+        cx, cy, live = emu.x, emu.y, emu.view == 0
+    for r, row in enumerate(grid[:rows]):
+        y = top + r * ch_h
+        c = 0
+        while c < len(row):
+            col = row[c][1]
+            j, s = c, ""
+            while j < len(row) and row[j][1] == col:
+                s += row[j][0]
+                j += 1
+            if s.strip():
+                d.text((pad + c * cw, y), s, font=f, fill=col)
+            c = j
+    if live and cy < len(grid) and cx < len(grid[cy]):
+        x0, y0 = pad + cx * cw, top + cy * ch_h
+        d.rectangle([x0, y0, x0 + cw - 1, y0 + ch_h - 1], fill=WHITE)
+        d.text((x0, y0), grid[cy][cx][0], font=f, fill=BG)
+    status = KEYS.status if KEYS is not None and KEYS.status else "Tastatur ok"
+    return f"{status}  ·  Shift+Bild ↑↓ = Verlauf"
 
 
 def page_desktop(d, W, H, top, bot):
@@ -698,6 +1299,7 @@ def run_fb(dev, sysdir, btn):
     size = fw * fh * bpp // 8
     log(f"Framebuffer {dev}: {fw}x{fh}, {bpp} bpp, Seiten: {', '.join(PAGES)}")
     idx, on, off_drawn, n = 0, True, False, 0
+    CUR["page"] = PAGES[0]
     with open(dev, "r+b", buffering=0) as f:
         try:
             mm = mmap.mmap(f.fileno(), size)
@@ -710,6 +1312,7 @@ def run_fb(dev, sysdir, btn):
                 for ev in btn.pop():
                     if ev == "tap":
                         idx = (idx + 1) % len(PAGES)
+                        CUR["page"] = PAGES[idx]
                         log(f"Seite: {PAGES[idx]}")
                     elif ev == "long":
                         on = not on
@@ -758,6 +1361,11 @@ def main():
     if not PAGES:
         log("Keine gueltigen Seiten konfiguriert.")
         return
+    global SHELL, KEYS
+    if "terminal" in PAGES:
+        SHELL = Shell()
+        KEYS = Keys(SHELL, lambda: CUR["page"] == "terminal")
+        KEYS.start()
     btn = Button()
     btn.start()
     log("Dashboard startet")
